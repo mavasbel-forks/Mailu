@@ -1,11 +1,6 @@
 """ Mailu admin app utilities
 """
 
-try:
-    import cPickle as pickle
-except ImportError:
-    import pickle
-
 import dns.resolver
 import dns.exception
 import dns.flags
@@ -22,6 +17,7 @@ import hmac
 import secrets
 import string
 import time
+from threading import Lock
 from tld import get_tld
 from tld import exceptions as tld_exceptions
 
@@ -40,9 +36,10 @@ import redis
 from wonderwords import RandomWord
 
 from datetime import datetime, timedelta
+from flask.json.tag import TaggedJSONSerializer
 from flask.sessions import SessionMixin, SessionInterface
 from itsdangerous.encoding import want_bytes
-from werkzeug.datastructures import CallbackDict
+from werkzeug.datastructures import Accept, CallbackDict, LanguageAccept
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 # Login configuration
@@ -73,8 +70,12 @@ def is_demo_account(user):
 
 
 def is_valid_localpart(localpart):
-    """Validate an RFC 5321/6531 dot-atom local-part."""
+    """Validate a local-part that can be used safely in mailbox paths."""
     if not isinstance(localpart, str) or not localpart:
+        return False
+    # The local-part is a component of Dovecot's mailbox home path. Allowing a
+    # slash here can make distinct email addresses resolve to the same path.
+    if '/' in localpart:
         return False
     try:
         if any(len(candidate.encode('utf-8')) > 64
@@ -104,6 +105,25 @@ def is_valid_email(email):
     except idna.IDNAError:
         return False
     return is_valid_localpart(localpart) and bool(validators.domain(domain))
+
+
+def normalize_domain_name(domain_name):
+    """Return the canonical Unicode spelling of a DNS domain name."""
+    if not isinstance(domain_name, str):
+        raise ValueError('invalid domain name')
+    domain_name = domain_name.lower().rstrip('.')
+    if not domain_name:
+        raise ValueError('invalid domain name')
+    try:
+        return idna.decode(idna.encode(domain_name))
+    except idna.IDNAError as error:
+        raise ValueError('invalid domain name') from error
+
+
+def domain_name_variants(domain_name):
+    """Include a trailing-dot spelling for records created before normalization."""
+    canonical_name = normalize_domain_name(domain_name)
+    return canonical_name, f'{canonical_name}.'
 
 def has_dane_record(domain, timeout=10):
     try:
@@ -161,15 +181,54 @@ def is_ip_in_subnet(ip, subnets=[]):
 # Application translation
 babel = flask_babel.Babel()
 
+def _browser_locale():
+    """Resolve each language range before comparing client preferences."""
+    translations = app.config.translations
+    languages = []
+    for language, quality in flask.request.accept_languages:
+        parts = language.lower().replace('_', '-').split('-')
+        if parts[0] == 'zh':
+            if len(parts) == 1 and quality == 0:
+                # Reject both scripts for a blanket Chinese exclusion.
+                languages.append(('zh_Hant', 0))
+            # An explicit script takes precedence over the region.
+            script = parts[1] if len(parts) > 1 and len(parts[1]) == 4 else None
+            region_index = 2 if script else 1
+            region = parts[region_index] if len(parts) > region_index else None
+            traditional = script == 'hant' or (script != 'hans' and region in ('tw', 'hk', 'mo'))
+            language = 'zh_Hant' if traditional else 'zh'
+        elif language != '*':
+            language = LanguageAccept([(language, 1)]).best_match(translations) or language
+        languages.append((language, quality))
+
+    accepted = Accept(languages)
+    # Preserve header order for equal weights; wildcard matches retain server order.
+    candidates = dict.fromkeys(language for language, _ in accepted if language in translations)
+    candidates.update(dict.fromkeys(translations))
+    # Ranges have already been resolved. Avoid a second primary-language fallback
+    # that could select a different Chinese script or revive a q=0 exclusion.
+    return accepted.best_match(candidates) or app.config['BABEL_DEFAULT_LOCALE']
+
+
+def get_locale_name(locale=None):
+    """Return the native language name, distinguishing the Chinese scripts."""
+    language = str(locale or get_locale())
+    if language == 'zh':
+        return '简体中文'
+    if language == 'zh_Hant':
+        return '繁體中文'
+    return app.config.translations[language].get_language_name().title()
+
+
 def get_locale():
     """ selects locale for translation """
     if not app.config['SESSION_COOKIE_NAME'] in flask.request.cookies:
-        return (flask.request.accept_languages.best_match(app.config.translations.keys())
-                or app.config['BABEL_DEFAULT_LOCALE'])
+        return _browser_locale()
     language = flask.session.get('language')
+    if language == 'zh_Hant_TW':
+        language = flask.session['language'] = 'zh_Hant'
     if not language in app.config.translations:
-        language = (flask.request.accept_languages.best_match(app.config.translations.keys())
-                or app.config['BABEL_DEFAULT_LOCALE'])
+        language = _browser_locale()
         flask.session['language'] = language
     return language
 
@@ -214,6 +273,11 @@ class RedisStore:
         else:
             self.redis.set(key, value)
 
+    def put_if_exists(self, key, value, ttl=None):
+        """ Update an item only if it has not been deleted. """
+        options = {'ex': int(ttl)} if ttl else {}
+        return self.redis.set(key, value, xx=True, **options)
+
     def delete(self, key):
         """ delete item from store. """
         self.redis.delete(key)
@@ -229,21 +293,35 @@ class DictStore:
 
     def __init__(self):
         self.dict = {}
+        self.lock = Lock()
+
+    @staticmethod
+    def _key(key):
+        """ Keys are bytes, as Redis returns them. """
+        return key.encode() if isinstance(key, str) else key
 
     def get(self, key):
         """ load item from store. """
-        return self.dict[key]
+        return self.dict[self._key(key)]
 
     def put(self, key, value, ttl=None):
         """ save item to store. """
-        self.dict[key] = value
+        self.dict[self._key(key)] = value
 
     def delete(self, key):
         """ delete item from store. """
-        try:
-            del self.dict[key]
-        except KeyError:
-            pass
+        key = self._key(key)
+        with self.lock:
+            self.dict.pop(key, None)
+
+    def put_if_exists(self, key, value, ttl=None):
+        """ Update an item only if it has not been deleted. """
+        key = self._key(key)
+        with self.lock:
+            if key not in self.dict:
+                return False
+            self.dict[key] = value
+            return True
 
     def list(self, prefix=None):
         """ return list of keys starting with prefix """
@@ -266,15 +344,19 @@ class MailuSession(CallbackDict, SessionMixin):
         key = want_bytes(key)
         if parsed := self.app.session_config.parse_key(key, self.app):
             try:
-                initial = pickle.loads(app.session_store.get(key))
-            except (KeyError, EOFError, pickle.UnpicklingError):
-                # either the cookie was manipulated or we did not find the
-                # session in the backend or the pickled data is invalid.
+                initial = self.app.session_config.session_serializer.loads(
+                    self.app.session_store.get(key)
+                )
+            except (KeyError, ValueError, TypeError, RecursionError):
+                # The session was not found or its JSON data is invalid.
                 # => start new session
                 pass
             else:
-                (self._uid, self._sid, self._created) = parsed
-                self._key = key
+                if isinstance(initial, dict):
+                    (self._uid, self._sid, self._created) = parsed
+                    self._key = key
+                else:
+                    initial = None
 
         if initial is None:
             # start new session
@@ -331,9 +413,15 @@ class MailuSession(CallbackDict, SessionMixin):
     def save(self):
         """ Save session to store. """
         set_cookie = False
-        # set uid from dict data
-        if self._uid is None:
-            self._uid = self.app.session_config.gen_uid(self.get('_user_id', ''))
+        # Session keys are scoped to the authenticated identity. A browser can
+        # carry a saved anonymous session through login, so refresh the UID
+        # prefix whenever Flask-Login changes _user_id.
+        uid = self.app.session_config.gen_uid(self.get('_user_id', ''))
+        if self._uid != uid:
+            if self._uid is not None:
+                self.delete(clear_token=False)
+                self._sid = None
+            self._uid = uid
 
         # create new session id for new or regenerated sessions and force setting the cookie
         if self._sid is None:
@@ -352,12 +440,16 @@ class MailuSession(CallbackDict, SessionMixin):
         if key != self._key:
             self.delete()
 
-        # save session
-        self.app.session_store.put(
-            key,
-            pickle.dumps(dict(self)),
-            app.config['SESSION_TIMEOUT'],
-        )
+        # A concurrent revocation may have deleted this key since it was
+        # loaded. Do not recreate it when this response finishes.
+        value = self.app.session_config.session_serializer.dumps(dict(self))
+        if key == self._key:
+            if not self.app.session_store.put_if_exists(
+                key, value, app.config['SESSION_TIMEOUT']
+            ):
+                return False
+        else:
+            self.app.session_store.put(key, value, app.config['SESSION_TIMEOUT'])
 
         self._key = key
 
@@ -387,6 +479,8 @@ class MailuSessionConfig:
         sid_bytes = self.sid_bits//8
 
         key = want_bytes(app.secret_key)
+
+        self.session_serializer = TaggedJSONSerializer()
 
         self._hmac    = hmac.new(hmac.digest(key, b'SESSION_UID_HASH', digest='sha256'), digestmod='sha256')
         self._uid_len = uid_bytes
@@ -523,9 +617,10 @@ class MailuSessionExtension:
         app = app or flask.current_app
 
         prefix = None if uid is None else app.session_config.gen_uid(uid)
+        keys = app.session_store.list(prefix)
 
         count = 0
-        for key in app.session_store.list(prefix):
+        for key in dict.fromkeys(keys):
             if key not in keep and not key.startswith(b'token-'):
                 app.session_store.delete(key)
                 count += 1

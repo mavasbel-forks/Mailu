@@ -46,6 +46,13 @@ def global_admin(args, kwargs):
     return flask_login.current_user.global_admin
 
 
+@permissions_wrapper
+def spam_admin(args, kwargs):
+    """Shared spam settings are editable by global or domain administrators."""
+    user = flask_login.current_user
+    return user.global_admin or bool(user.get_managed_domains())
+
+
 def _can_manage_user(actor, target):
     """ Whether ``actor`` may manage the account of ``target`` (a User).
 
@@ -77,14 +84,23 @@ def domain_admin(args, kwargs, model, key):
     When the resource is a User, the manager must additionally outrank the
     target (see ``_can_manage_user``) so a domain manager cannot take over a
     higher-privileged account that owns a mailbox in the managed domain (#2685).
+    Owner-managed aliases use the same rank check; orphaned owner aliases are
+    restricted to global administrators.
     """
     obj = models.db.session.get(model, kwargs[key])
     if obj:
+        actor = flask_login.current_user
+        if actor.global_admin:
+            return True
         domain = obj if type(obj) is models.Domain else obj.domain
-        if domain not in flask_login.current_user.get_managed_domains():
+        if domain not in actor.get_managed_domains():
             return False
         if isinstance(obj, models.User):
-            return _can_manage_user(flask_login.current_user, obj)
+            return _can_manage_user(actor, obj)
+        if isinstance(obj, models.Alias) and obj.owner_email:
+            if obj.owner is None:
+                return False
+            return _can_manage_user(actor, obj.owner)
         return True
 
 

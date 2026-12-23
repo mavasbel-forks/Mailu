@@ -15,7 +15,8 @@ domain_fields = api.model('Domain', {
     'comment': fields.String(description='a comment'),
     'max_users': fields.Integer(description='maximum number of users', min=-1, default=-1),
     'max_aliases': fields.Integer(description='maximum number of aliases', min=-1, default=-1),
-    'max_quota_bytes': fields.Integer(description='maximum quota for mailbox', min=0),
+    'max_quota_bytes': fields.Integer(description='maximum quota for each mailbox', min=0),
+    'max_domain_quota_bytes': fields.Integer(description='best-effort aggregate storage limit for the domain', min=0),
     'signup_enabled': fields.Boolean(description='allow signup'),
     'passkey_require_enrollment': fields.Boolean(description='require every user to enroll a passkey before continuing after sign-in'),
     'passkey_enforce_aaguid': fields.Boolean(description='enforce the domain AAGUID policy'),
@@ -35,7 +36,8 @@ domain_fields_update = api.model('DomainUpdate', {
     'comment': fields.String(description='a comment'),
     'max_users': fields.Integer(description='maximum number of users', min=-1, default=-1),
     'max_aliases': fields.Integer(description='maximum number of aliases', min=-1, default=-1),
-    'max_quota_bytes': fields.Integer(description='maximum quota for mailbox', min=0),
+    'max_quota_bytes': fields.Integer(description='maximum quota for each mailbox', min=0),
+    'max_domain_quota_bytes': fields.Integer(description='best-effort aggregate storage limit for the domain', min=0),
     'signup_enabled': fields.Boolean(description='allow signup'),
     'passkey_require_enrollment': fields.Boolean(description='require every user to enroll a passkey before continuing after sign-in'),
     'passkey_enforce_aaguid': fields.Boolean(description='enforce the domain AAGUID policy'),
@@ -57,7 +59,8 @@ domain_fields_get = api.model('DomainGet', {
     'managers': fields.List(fields.String(attribute='email', description='manager of domain')),
     'max_users': fields.Integer(description='maximum number of users', min=-1, default=-1),
     'max_aliases': fields.Integer(description='maximum number of aliases', min=-1, default=-1),
-    'max_quota_bytes': fields.Integer(description='maximum quota for mailbox', min=0),
+    'max_quota_bytes': fields.Integer(description='maximum quota for each mailbox', min=0),
+    'max_domain_quota_bytes': fields.Integer(description='best-effort aggregate storage limit for the domain', min=0),
     'signup_enabled': fields.Boolean(description='allow signup'),
     'passkey_require_enrollment': fields.Boolean(description='require every user to enroll a passkey before continuing after sign-in'),
     'passkey_enforce_aaguid': fields.Boolean(description='enforce the domain AAGUID policy'),
@@ -186,7 +189,16 @@ class Domains(Resource):
     @common.api_token_authorization
     def post(self):
         """ Create a new domain """
-        data = api.payload
+        data = dict(api.payload)
+        try:
+            data['name'] = utils.normalize_domain_name(data['name'])
+            if 'alternatives' in data:
+                data['alternatives'] = [
+                    utils.normalize_domain_name(name)
+                    for name in data['alternatives']
+                ]
+        except ValueError:
+            return { 'code': 400, 'message': 'Invalid domain name'}, 400
         if not validators.domain(data['name']):
             return { 'code': 400, 'message': f'Domain {data["name"]} is not a valid domain'}, 400
 
@@ -215,6 +227,8 @@ class Domains(Resource):
             domain_new.max_aliases = data['max_aliases']
         if 'max_quota_bytes' in data:
             domain_new.max_quota_bytes = data['max_quota_bytes']
+        if 'max_domain_quota_bytes' in data:
+            domain_new.max_domain_quota_bytes = data['max_domain_quota_bytes']
         if 'signup_enabled' in data:
             domain_new.signup_enabled = data['signup_enabled']
         models.db.session.add(domain_new)
@@ -257,9 +271,16 @@ class Domain(Resource):
         domain_found = models.db.session.get(models.Domain, domain)
         if not domain_found:
             return { 'code': 404, 'message': f'Domain {domain} does not exist'}, 404
-        data = api.payload
+        data = dict(api.payload)
 
         if 'alternatives' in data:
+            try:
+                data['alternatives'] = [
+                    utils.normalize_domain_name(name)
+                    for name in data['alternatives']
+                ]
+            except ValueError:
+                return { 'code': 400, 'message': 'Invalid alternative domain name'}, 400
             #check if duplicate alternatives are supplied
             if [x for x in data['alternatives'] if data['alternatives'].count(x) >= 2]:
                 return { 'code': 409, 'message': f'Duplicate alternative domain names in request' }, 409
@@ -280,6 +301,8 @@ class Domain(Resource):
             domain_found.max_aliases = data['max_aliases']
         if 'max_quota_bytes' in data:
             domain_found.max_quota_bytes = data['max_quota_bytes']
+        if 'max_domain_quota_bytes' in data:
+            domain_found.max_domain_quota_bytes = data['max_domain_quota_bytes']
         if 'signup_enabled' in data:
             domain_found.signup_enabled = data['signup_enabled']
         if error := _set_passkey_policy(domain_found, data):
@@ -538,7 +561,12 @@ class Alternatives(Resource):
     @common.api_token_authorization
     def post(self):
         """ Create a new alternative (for domain) """
-        data = api.payload
+        data = dict(api.payload)
+        try:
+            data['name'] = utils.normalize_domain_name(data['name'])
+            data['domain'] = utils.normalize_domain_name(data['domain'])
+        except ValueError:
+            return { 'code': 400, 'message': 'Invalid domain name'}, 400
         if not validators.domain(data['name']):
             return { 'code': 400, 'message': f'Alternative domain {data["name"]} is not a valid domain'}, 400
         if not validators.domain(data['domain']):

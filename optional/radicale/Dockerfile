@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile-upstream:1.4.3
+# syntax=docker/dockerfile-upstream:1.29.0
 
 # webdav image
 FROM base
@@ -8,6 +8,7 @@ LABEL version=$VERSION
 
 COPY radicale.conf /
 COPY start.py /
+COPY run_radicale.py /
 
 RUN echo $VERSION >/version
 

@@ -64,8 +64,7 @@ def _csrf_error():
 def _account_setup_requires_passkey(user):
     return bool(
         user.passkey_enroll_next_login
-        or user.domain.passkey_require_enrollment
-        or flask.current_app.config.get('PASSKEY_REQUIRED', False)
+        or auth_flow.passkeys_required(user)
     )
 
 
@@ -182,7 +181,7 @@ def passkey_signup_register(token):
         )
         return flask.jsonify(error=str(exc)), exc.status
 
-    user.password = models.User.get_password_context().hash(secrets.token_urlsafe(32))
+    user.set_password(secrets.token_urlsafe(32))
     user.change_pw_next_login = False
     try:
         models.db.session.add(user)
@@ -297,15 +296,12 @@ def passkey_authentication_options():
     if email and not utils.is_valid_email(email):
         return flask.jsonify(error='Enter a valid email address, or leave it blank to choose a passkey.'), 400
     target = payload.get('target', 'admin')
-    if target == 'admin' and str(flask.current_app.config['ADMIN']).upper() != 'FALSE':
-        destination = flask.current_app.config['WEB_ADMIN']
-    elif target == 'webmail' and str(flask.current_app.config['WEBMAIL']).upper() != 'NONE':
-        destination = flask.current_app.config['WEB_WEBMAIL']
-    else:
+    if not (
+        target == 'admin' and str(flask.current_app.config['ADMIN']).upper() != 'FALSE'
+        or target == 'webmail' and signin.webmail.available(flask.current_app.config)
+    ):
         return flask.jsonify(error='Invalid sign-in destination.'), 400
-    if payload.get('explicit') is not True:
-        destination = signin.pending() or destination
-    flask.session['passkey_login_destination'] = destination
+    flask.session['passkey_login_destination'] = signin.resolve_selected(target)
     user = models.User.get(email) if email else None
     domain = models.db.session.get(models.Domain, email.rsplit('@', 1)[1]) if email else None
     credentials = user.passkeys if user and user.enabled else []
