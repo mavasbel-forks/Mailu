@@ -12,7 +12,7 @@ Personal fork for tracking and reference. All credit belongs to the upstream pro
 
 - Upstream: [Mailu/Mailu](https://github.com/Mailu/Mailu)
 - Project site: [mailu.io](https://mailu.io)
-- This fork: [mavasbel/Mailu](https://github.com/mavasbel/Mailu) (branch `master`, kept as-is)
+- This fork: [mavasbel-forks/Mailu](https://github.com/mavasbel-forks/Mailu) (branch `master`, kept as-is)
 - Sync note: upstream is the source of truth; this fork may lag behind. Check upstream for the current state.
 
 ## Run
@@ -23,4 +23,4 @@ No install here — follow the upstream setup at [mailu.io](https://mailu.io) an
 
 - [Upstream Mailu/Mailu](https://github.com/Mailu/Mailu)
 - [mailu.io](https://mailu.io)
-- [This fork](https://github.com/mavasbel/Mailu)
+- [This fork](https://github.com/mavasbel-forks/Mailu)
